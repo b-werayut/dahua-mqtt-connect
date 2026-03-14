@@ -9,6 +9,7 @@ const BASE = "https://85.204.247.84";
 const AUTHORIZE_URL = `${BASE}/brms/api/v1.0/accounts/authorize`;
 const KEEPALIVE_URL = `${BASE}/brms/api/v1.0/accounts/keepalive`;
 const MQ_CONFIG_URL = `${BASE}/brms/api/v1.0/BRM/Config/GetMqConfig`;
+
 const WEBHOOK_URL = "http://localhost:3005/api/vms/event";
 
 const agent = new https.Agent({
@@ -28,7 +29,6 @@ class VMSService {
     this.secretVector = null;
 
     this.mqttClient = null;
-
     this.keepAliveTimer = null;
 
     this.mqUser = null;
@@ -81,7 +81,7 @@ class VMSService {
     const cipherBase64 = CryptoJS.enc.Base64.stringify(cipherWordArray);
 
     const decrypted = CryptoJS.AES.decrypt(cipherBase64, key, {
-      iv: iv,
+      iv,
       mode: CryptoJS.mode.CBC,
       padding: CryptoJS.pad.Pkcs7,
     });
@@ -121,7 +121,6 @@ class VMSService {
       if (err.response?.status === 401) {
         return err.response.data;
       }
-
       throw err;
     }
   }
@@ -152,7 +151,7 @@ class VMSService {
         userName: this.userName,
         signature,
         randomKey: auth.randomKey,
-        publicKey: this.clientPublicKey, // ✅ ใช้ key เดิม
+        publicKey: this.clientPublicKey,
         clientType: "WINPC_V2",
         ipAddress: "",
         loginType: "1",
@@ -165,12 +164,14 @@ class VMSService {
     this.token = res.data.token;
     this.userId = res.data.userId;
 
-    console.log("LOGIN SUCCESS TOKEN:", this.token);
+    console.log("LOGIN SUCCESS");
   }
 
   /* ---------------- KEEPALIVE ---------------- */
 
   startKeepAlive() {
+    if (this.keepAliveTimer) return;
+
     this.keepAliveTimer = setInterval(async () => {
       if (!this.token) return;
 
@@ -190,6 +191,13 @@ class VMSService {
         await this.relogin();
       }
     }, 30000);
+  }
+
+  stopKeepAlive() {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
   }
 
   /* ---------------- MQ CONFIG ---------------- */
@@ -242,21 +250,34 @@ class VMSService {
 
     this.mqttClient.on("connect", () => {
       console.log("MQTT CONNECTED");
-
       this.subscribeTopics();
-    });
-
-    this.mqttClient.on("error", async (err) => {
-      console.log("MQ ERROR:", err.message);
-
-      if (err.message.includes("Not authorized")) {
-        await this.relogin();
-      }
     });
 
     this.mqttClient.on("message", (topic, msg) => {
       this.handleMQEvent(topic, msg.toString());
     });
+
+    this.mqttClient.on("close", async () => {
+      console.log("MQ CLOSED");
+
+      if (!this.isRelogin) {
+        await this.relogin();
+      }
+    });
+
+    this.mqttClient.on("error", (err) => {
+      console.log("MQ ERROR:", err.message);
+    });
+  }
+
+  async disconnectMQTT() {
+    if (!this.mqttClient) return;
+
+    await new Promise((resolve) => {
+      this.mqttClient.end(true, resolve);
+    });
+
+    this.mqttClient = null;
   }
 
   subscribeTopics() {
@@ -268,7 +289,6 @@ class VMSService {
 
     topics.forEach((t) => {
       this.mqttClient.subscribe(t);
-
       console.log("SUBSCRIBED:", t);
     });
   }
@@ -284,22 +304,16 @@ class VMSService {
       return;
     }
 
-    const method = json.method;
-    const info = json.info;
+    const { method, info } = json;
 
     console.log("MQ EVENT:", method);
 
     if (method === "vms.notifyUserTokenExpiration") {
-      console.log("TOKEN UPDATE");
+      console.log("TOKEN ROTATION");
 
       this.token = info.token;
 
-      if (this.mqttClient) {
-        this.mqttClient.end(true);
-        this.mqttClient = null;
-      }
-
-      // reconnect โดยใช้ credential เดิม
+      await this.disconnectMQTT();
       await this.connectMQTT(false);
 
       return;
@@ -321,7 +335,7 @@ class VMSService {
     }
   }
 
-  /* ---------------- RELLOGIN ---------------- */
+  /* ---------------- RELOGIN ---------------- */
 
   async relogin() {
     const now = Date.now();
@@ -335,14 +349,15 @@ class VMSService {
     console.log("RELOGIN START");
 
     try {
-      if (this.mqttClient) {
-        this.mqttClient.end(true);
-        this.mqttClient = null;
-      }
+      this.stopKeepAlive();
+
+      await this.disconnectMQTT();
 
       await this.login();
 
-      await this.connectMQTT(true); // reload MQ config
+      await this.connectMQTT(true);
+
+      this.startKeepAlive();
     } catch (err) {
       console.log("RELOGIN ERROR:", err.message);
     }
